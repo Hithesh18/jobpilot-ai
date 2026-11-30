@@ -105,6 +105,8 @@ HARD_BLOCK_TITLE = re.compile(
     r"\bstaff\b|\bprincipal\b|\blead\b|\bteam.?lead\b|\bhead of\b|\bdirector\b|\bvp\b|\barchitect\b|"
     r"\bengineering manager\b|\bfounding\b|\bco-?founder\b|\bforward deployed\b|\bsolutions? engineer\b|"
     r"\bconsultant\b|\bberater\b|\bdata platform\b|\bdata engineer\b|\bdata lake\b|\bmlops\b|\bsre\b|"
+    r"\bquality engineer\b|\bqa engineer\b|\bsdet\b|\btest automation engineer\b|"
+    r"\bmobile\b|\breact native\b|\bionic\b|\bflutter\b|\bios\b|\bandroid\b|"
     r"\bwerkstudent|\bworking student|\bintern\b|\binternship|\bpraktik",
     re.I,
 )
@@ -251,6 +253,14 @@ def check_jd_dealbreakers(spec: dict, jd_raw: str) -> list[str]:
         reasons.append("Defense / security clearance requirement detected in JD")
     if HELPDESK_KO.search(jd_body) and not spec.get("override_helpdesk_false_positive"):
         reasons.append("Internal IT Helpdesk / Servicedesk / Power Platform role detected in JD")
+    if re.search(r"\b(?:react native|ionic|capacitor|flutter|tauri)\b", jd_body, re.I) and not spec.get("override_mobile_false_positive"):
+        m_mob = re.search(r"\b(?:react native|ionic|capacitor|flutter|tauri)\b", jd_body, re.I)
+        mob_ctx = jd_body[max(0, m_mob.start() - 40) : min(len(jd_body), m_mob.end() + 50)]
+        if not re.search(r"plus|nice[- ]to[- ]have|bonus|optional|von vorteil|wünschenswert", mob_ctx, re.I):
+            reasons.append(f"Mobile / desktop-native stack requirement detected in JD: '{m_mob.group(0)}'")
+    is_german_jd = len(re.findall(r"\b(?:deine?\s+aufgaben|dein\s+profil|wir\s+bieten|was\s+du\s+mitbringst|berufserfahrung)\b", jd_body, re.I)) >= 2
+    if is_german_jd and not re.search(r"\b(?:english|englisch\w*|international\w*)\b", jd_body, re.I) and not spec.get("override_german_false_positive"):
+        reasons.append("100% German-only JD with zero mention of English or international team environment")
 
     return reasons
 
@@ -1011,7 +1021,7 @@ def main(spec_path: str) -> bool:
         if not progressed:
             break
 
-    # 4. Trim cleanly if 2 pages while strictly protecting ALL JD-matched tokens
+    # 4. Fit cleanly onto 1 page WITHOUT ever deleting skills from already-1-line skill rows!
     def _item_is_jd_protected(item_str: str) -> bool:
         it_l = item_str.lower()
         for jdp in all_jd_phrases_low:
@@ -1019,14 +1029,18 @@ def main(spec_path: str) -> bool:
                 return True
         return False
 
+    # Step 4A: Only trim a skill row if that specific row is wrapping onto a 2nd line (> 92 chars)
     guard = 0
-    while pages > 1 and guard < 16:
+    while pages > 1 and guard < 12:
         guard += 1
         trimmed_any = False
         for row in ["Cloud and DevOps", "Testing and Tools", "Data and Messaging", "AI Engineering", "Web and Frameworks"]:
-            items = _split_skill_items(get_row(tex, row))
+            cur_row_str = get_row(tex, row)
+            if len(cur_row_str) <= 92:
+                continue
+            items = _split_skill_items(cur_row_str)
             for i in range(len(items) - 1, -1, -1):
-                if len(items) <= 4:
+                if len(items) <= 6:
                     break
                 if not _item_is_jd_protected(items[i]):
                     items.pop(i)
@@ -1039,6 +1053,20 @@ def main(spec_path: str) -> bool:
                 break
         if not trimmed_any:
             break
+
+    # Step 4B: If all skill rows are already 1 line and PDF still spills by 1-2 lines, tighten vertical spacing gently
+    spacing_adjustments = [
+        (r"\titlespacing*{\section}{0pt}{5.5pt}{2.5pt}", r"\titlespacing*{\section}{0pt}{4.2pt}{2.0pt}"),
+        (r"\setlist[itemize]{leftmargin=1.2em, itemsep=1pt, topsep=1.5pt, parsep=0pt}", r"\setlist[itemize]{leftmargin=1.2em, itemsep=0.4pt, topsep=1.0pt, parsep=0pt}"),
+        (r"\usepackage[left=0.46in, right=0.46in, top=0.33in, bottom=0.33in]{geometry}", r"\usepackage[left=0.45in, right=0.45in, top=0.28in, bottom=0.28in]{geometry}"),
+    ]
+    for old_sp, new_sp in spacing_adjustments:
+        if pages <= 1:
+            break
+        if old_sp in tex:
+            tex = tex.replace(old_sp, new_sp, 1)
+            (folder / "resume.tex").write_text(reorder(tex, order), encoding="utf-8")
+            pages = compile_(folder, "resume.tex", RES)
 
     r = subprocess.run([PY, str(H / "validate_resume_pdf.py"), str(folder / RES)], capture_output=True, text=True)
     qa = (r.stdout + r.stderr).strip().splitlines()[-1]
